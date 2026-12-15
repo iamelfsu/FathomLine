@@ -1,0 +1,14 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+
+data/processed/*.parquet
+data/processed/*.duckdb
+data/processed/*.duckdb.wal
+
+.DS_Store
+Thumbs.db
+.vscode/
