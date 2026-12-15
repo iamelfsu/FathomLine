@@ -153,3 +153,193 @@ def run_cleaning_pipeline(
         "Prevents a single misplaced chart ID from distorting depth scales and averages.",
     )
 
+    # 9. Convert verified soundingTy units to meters and quarantine unverified units
+    unit_src = df["soundingty"].astype("string").str.lower().fillna("")
+    is_fathom = unit_src.str.contains("fathom", regex=False)
+    is_feet = unit_src.str.contains("feet", regex=False)
+    is_meter = unit_src.str.contains("meter", regex=False)
+    df["depth_unit_std"] = np.select(
+        [is_fathom, is_feet, is_meter],
+        ["fathom", "feet", "meter"],
+        default="unverified",
+    )
+    factor = np.select(
+        [is_fathom, is_feet, is_meter],
+        [1.8288, 0.3048, 1.0],
+        default=np.nan,
+    )
+    df["depth_m"] = (df["depth_raw_num"] * factor).round(2)
+    df["is_unconvertible_depth"] = df["depth_raw_num"].notna() & df["depth_m"].isna()
+    record(
+        9,
+        "Convert soundingTy units to meters",
+        "Mixed 'Feet and tenths', 'Meters and tenths', 'Fathoms and tenths', wire-drag units, and blank units",
+        "Applied np.select (fathom*1.8288, feet*0.3048, meter*1.0); blank units left NaN",
+        int((df["depth_raw_num"].notna() & (is_fathom | is_feet)).sum()),
+        "Positive depths with blank soundingTy cannot be converted safely and are quarantined.",
+    )
+
+    # 10. Treat yearSunk == 0 as missing and recover 4-digit years from history
+    raw_year = pd.to_numeric(df["yearsunk"], errors="coerce")
+    col_year = raw_year.where(raw_year.between(1500, 2026), np.nan)
+    hist_src = df["history"].astype("string").str.lower().fillna("")
+    hist_year = pd.to_numeric(
+        hist_src.str.extract(r"\b(1[6-9]\d{2}|20[0-2]\d)\b", expand=False),
+        errors="coerce",
+    )
+    rescued_year = col_year.isna() & hist_year.notna()
+    df["year_sunk_clean"] = col_year.fillna(hist_year)
+    df["year_source"] = np.select(
+        [col_year.notna(), rescued_year],
+        ["column", "extracted_from_history"],
+        default="missing",
+    )
+    record(
+        10,
+        "Replace yearSunk=0 and extract archive years",
+        "Missing years are coded as 0 in yearSunk while dates appear inside history notes",
+        "Converted 0 to NaN, extracted 4-digit years (1600-2026), and tagged year_source",
+        int(rescued_year.sum()),
+        "year_source separates explicit sinking years from survey/report years in history.",
+    )
+
+    # 11. Derive century bucket
+    df["century"] = np.where(
+        df["year_sunk_clean"].notna(),
+        ((df["year_sunk_clean"] - 1) // 100 + 1).astype("Int64").astype("string") + "th c.",
+        "Unknown",
+    )
+    record(
+        11,
+        "Derive century bucket",
+        "Individual years fragment historical distribution plots",
+        "Computed century via vectorized integer division",
+        int(df["year_sunk_clean"].notna().sum()),
+        "Undated records remain visible in the explicit 'Unknown' bucket.",
+    )
+
+    # 12. Classify vesselTerm properly (named vessels vs generic labels vs missing)
+    vt_raw = df["vesselterm"].astype("string")
+    vt_low = vt_raw.str.lower().fillna("")
+    df["feature_category"] = np.select(
+        [
+            vt_raw.isna(),
+            vt_low.str.contains(r"^wrec?ks?$", regex=True),
+            vt_low.str.contains("obstruction|obstr", regex=True),
+            vt_low.str.contains("fish haven|dump site|well|baseline|sdng", regex=True),
+        ],
+        [
+            "Unnamed Wreck / Feature",
+            "Generic Wreck Label",
+            "Obstruction",
+            "Charted Site / Structure",
+        ],
+        default="Named Vessel",
+    )
+    record(
+        12,
+        "Classify vesselTerm (named vessels vs generic labels)",
+        "vesselTerm mixes actual ship names (e.g. USS BENEVOLENCE), typos ('WREC'), 'UNKNOWN', and 'OBSTRUCTION'",
+        "Separated into 5 semantic categories using vectorized np.select", 
+        int(df["feature_category"].eq("Named Vessel").sum()),
+        "Preserves named vessels instead of lumping them into 'Other / Unknown'.",
+    )
+
+        # 13. Extract incident / feature cause from history remarks
+    df["cause_group"] = np.select(
+        [
+            hist_src.str.contains(r"storm|gale|hurricane|weather", regex=True),
+            hist_src.str.contains(r"collision|collided|rammed", regex=True),
+            hist_src.str.contains(r"fire|burned|explosion|exploded", regex=True),
+            hist_src.str.contains(r"torpedo|submarine|war|mine|bombed|ordnance", regex=True),
+            hist_src.str.contains(r"grounded|aground|stranded|reef|shoal", regex=True),
+        ],
+        [
+            "Storm / Weather",
+            "Collision",
+            "Fire / Explosion",
+            "War / Ordnance",
+            "Grounding / Stranding",
+        ],
+        default="Unspecified",
+    )
+    record(
+        13,
+        "Classify reported cause from history text",
+        "Incident causes are embedded in unstructured Coast Guard and survey remarks",
+        "Vectorized regex keyword rules into 5 cause groups",
+        int((df["cause_group"] != "Unspecified").sum()),
+        "Remarks without a clear cause stay 'Unspecified' instead of guessing.",
+    )
+
+    # 14. Normalize position quality and display name
+    df["position_quality"] = df["positionqu"].astype("string").str.title().fillna("Unspecified")
+    df["display_name"] = df["vesselterm"].astype("string").fillna("Unnamed Record")
+    record(
+        14,
+        "Normalize position quality and display name",
+        "Mixed case qualifiers and missing vessel names for map tooltips",
+        "Standardized positionQu with str.title and added display-only fallback label",
+        int(df["display_name"].eq("Unnamed Record").sum()),
+        "Display fallback never alters numeric aggregations.",
+    )
+
+    # 15. Deduplicate repeated archive entries
+    before_dedup = len(df)
+    df["_lat_r"] = df["lat"].round(4)
+    df["_lon_r"] = df["lon"].round(4)
+    df = df.drop_duplicates(
+        subset=["display_name", "_lat_r", "_lon_r", "year_sunk_clean"]
+    ).drop(columns=["_lat_r", "_lon_r"])
+    dedup_removed = before_dedup - len(df)
+    record(
+        15,
+        "Deduplicate repeated archive records",
+        "Duplicate entries sharing name, 4-decimal position, and year",
+        "Applied drop_duplicates on display_name, rounded coordinates, and year",
+        dedup_removed,
+        "Keeps distinct vessels that share a name at different coordinates.",
+    )
+
+    assert len(df) + empty_removed + dedup_removed == len(raw_df), "Row reconciliation failed"
+
+    unconv_cnt = int(df["is_unconvertible_depth"].sum())
+    if unconv_cnt > 0:
+        alerts.append(
+            f"{unconv_cnt} positive depth readings lacked a verified soundingTy unit and were quarantined."
+        )
+    if int(extreme_depth.sum()) > 0:
+        alerts.append(
+            f"{int(extreme_depth.sum())} corrupted depth outlier(s) (>2000 raw units, e.g. chart ID 12402) were masked to NaN."
+        )
+    if int(zero_or_neg_depth.sum()) > 0:
+        alerts.append(
+            f"{int(zero_or_neg_depth.sum())} zero/negative depth sentinel values were converted to NaN."
+        )
+    if dedup_removed > 0:
+        alerts.append(f"{dedup_removed} duplicate archive records were removed.")
+
+    clean_cols = [
+        "display_name",
+        "feature_category",
+        "cause_group",
+        "position_quality",
+        "chart_clean",
+        "lat",
+        "lon",
+        "depth_raw_num",
+        "depth_unit_std",
+        "depth_m",
+        "is_unconvertible_depth",
+        "year_sunk_clean",
+        "year_source",
+        "century",
+    ]
+    cleaned_df = df[clean_cols].reset_index(drop=True)
+    quarantine_df = cleaned_df.loc[cleaned_df["is_unconvertible_depth"]].reset_index(drop=True)
+
+    parquet_out = Path(parquet_path)
+    parquet_out.parent.mkdir(parents=True, exist_ok=True)
+    cleaned_df.to_parquet(parquet_out, engine="pyarrow", index=False)
+
+    return raw_df, cleaned_df, quarantine_df, steps, alerts
